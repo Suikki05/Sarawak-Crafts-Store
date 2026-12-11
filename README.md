@@ -1,6 +1,6 @@
 # Sarawak Crafts Store
 
-Mock online store selling Sarawak crafts. TMT3693 / TMN3223 Web Application Development final assessment.
+Mock online store selling Sarawak crafts. TMT3693 Web Application Development final assessment.
 
 ## Tech stack
 - PHP (server-side), MySQL (database)
