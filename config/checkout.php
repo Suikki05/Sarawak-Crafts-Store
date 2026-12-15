@@ -1,75 +1,82 @@
 <?php
 require 'db.php';
 if (!isset($_SESSION['user_id'])) { header("Location: login.html"); exit; }
-$uid = $_SESSION['user_id'];
 
-$pdo->beginTransaction();
-$error = '';
-$orderId = 0;
+$user_id = $_SESSION['user_id'];
 
-try {
-    // 1. Get Cart Items
-    $stmt = $pdo->prepare("SELECT product_id, qty FROM cart WHERE user_id=?");
-    $stmt->execute([$uid]);
-    $cartItems = $stmt->fetchAll(PDO::FETCH_ASSOC);
+// Load user
+$stmt = $pdo->prepare("SELECT * FROM users WHERE id=?");
+$stmt->execute([$user_id]);
+$user = $stmt->fetch(PDO::FETCH_ASSOC);
 
-    if (empty($cartItems)) {
-        throw new Exception("Your cart is empty. (Did you accidentally refresh the page?)");
-    }
+// Load cart items
+$stmt = $pdo->prepare(
+    "SELECT c.product_id, c.qty, p.name, p.price
+     FROM cart c JOIN products p ON p.id = c.product_id
+     WHERE c.user_id = ?"
+);
+$stmt->execute([$user_id]);
+$items = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-    // 2. Deduct Stock (Atomic Operation)
-    foreach ($cartItems as $c) {
-        // This query ONLY works if stock >= qty.
-        $upd = $pdo->prepare("UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?");
-        $upd->execute([$c['qty'], $c['product_id'], $c['qty']]);
-        
-        if ($upd->rowCount() === 0) {
-            throw new Exception("Not enough stock for product ID: " . $c['product_id']);
+if (!$items) {
+    die("Your cart is empty. <a href='index.php'>Go shopping</a>");
+}
+
+$total = 0;
+foreach ($items as $it) { $total += $it['price'] * $it['qty']; }
+
+$msg = '';
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // Take delivery info from the logged-in user's profile (read-only)
+    $name     = trim($user['name']     ?? '');
+    $phone    = trim($user['phone']    ?? '');
+    $address  = trim($user['address']  ?? '');
+    $city     = trim($user['city']     ?? '');
+    $postcode = trim($user['postcode'] ?? '');
+
+    if ($name === '' || $address === '') {
+        $msg = 'Please complete your name and address in your Profile before ordering.';
+    } else {
+        try {
+            $pdo->beginTransaction();
+
+            $stmt = $pdo->prepare(
+                "INSERT INTO orders (user_id, name, phone, address, city, postcode, total_amount, status, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NOW())"
+            );
+            $stmt->execute([$user_id, $name, $phone, $address, $city, $postcode, $total]);
+            $order_id = $pdo->lastInsertId();
+
+            // ✅ FIXED: unit_price instead of price
+            $insItem = $pdo->prepare(
+                "INSERT INTO order_items (order_id, product_id, name, unit_price, qty)
+                 VALUES (?, ?, ?, ?, ?)"
+            );
+            $updStock = $pdo->prepare(
+                "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?"
+            );
+            foreach ($items as $it) {
+                $insItem->execute([$order_id, $it['product_id'], $it['name'], $it['price'], $it['qty']]);
+                $updStock->execute([$it['qty'], $it['product_id'], $it['qty']]);
+            }
+
+            $pdo->prepare("DELETE FROM cart WHERE user_id=?")->execute([$user_id]);
+
+            $pdo->commit();
+            header("Location: orders.php");
+            exit;
+        } catch (Exception $e) {
+            $pdo->rollBack();
+            $msg = 'Order failed: ' . $e->getMessage();
         }
     }
-
-    // 3. Calculate Total
-    $total = 0;
-    $priceStmt = $pdo->prepare("SELECT price FROM products WHERE id=?");
-    foreach ($cartItems as $c) {
-        $priceStmt->execute([$c['product_id']]);
-        $price = $priceStmt->fetchColumn();
-        $total += $price * $c['qty'];
-    }
-
-    // 4. Create Order
-    $pdo->prepare("INSERT INTO orders (user_id, total_amount, status) VALUES (?, ?, 'paid')")
-        ->execute([$uid, $total]);
-    $orderId = $pdo->lastInsertId();
-
-    // 5. Save Order Items
-    $ins = $pdo->prepare("INSERT INTO order_items (order_id, product_id, qty, unit_price) VALUES (?, ?, ?, ?)");
-    foreach ($cartItems as $c) {
-        $priceStmt->execute([$c['product_id']]);
-        $price = $priceStmt->fetchColumn();
-        $ins->execute([$orderId, $c['product_id'], $c['qty'], $price]);
-    }
-
-    // 6. Clear Cart
-    $pdo->prepare("DELETE FROM cart WHERE user_id=?")->execute([$uid]);
-
-    // 7. Save Email Log
-    $emailLog = "To User ID: $uid | Order: #$orderId | Total: RM $total\n";
-    file_put_contents('emails.log', $emailLog, FILE_APPEND);
-
-    // 8. COMMIT TRANSACTION
-    $pdo->commit();
-
-} catch (Exception $e) {
-    // If ANYTHING fails, ROLLBACK (prevent overselling)
-    $pdo->rollBack();
-    $error = $e->getMessage();
 }
 ?>
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Checkout Status</title>
+    <title>Checkout</title>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -78,28 +85,51 @@ try {
         <h1>Sarawak Craft</h1>
         <div>
             <a href="index.php">Shop</a>
+            <a href="cart.php">Cart 🛒</a>
             <a href="orders.php">My Orders</a>
+            <a href="profile.php">Profile</a>
+            <a href="logout.php" style="color:#e74c3c;">Logout</a>
         </div>
     </div>
 </nav>
 
-<div class="container" style="text-align: center; margin-top: 50px;">
-    <?php if ($error): ?>
-        <!-- ERROR UI -->
-        <h2 style="color: #e74c3c;">Checkout Failed ❌</h2>
-        <p style="margin: 20px 0; font-size: 18px; background:#f8d7da; color:#721c24; padding:15px; border-radius:5px;">
-            <?= htmlspecialchars($error) ?>
-        </p>
-        <a href="cart.php" class="btn btn-primary" style="background:#3498db;">Back to Cart</a>
-    <?php else: ?>
-        <!-- SUCCESS UI -->
-        <h2 style="color: #2ecc71;">Payment Successful ✅</h2>
-        <p style="margin: 20px 0; font-size: 18px;">Your Order <b>#<?= $orderId ?></b> has been placed successfully.</p>
-        <p>A confirmation email has been generated in the backend.</p>
-        <br>
-        <a href="orders.php" class="btn btn-success" style="background:#2ecc71;">View My Order History</a>
-        <a href="index.php" class="btn" style="background:#3498db;">Continue Shopping</a>
+<div class="container">
+    <h2>Checkout</h2>
+
+    <?php if ($msg): ?>
+        <p style="color:red;"><?= htmlspecialchars($msg) ?></p>
     <?php endif; ?>
+
+    <h3>Order Summary</h3>
+    <table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse; margin-bottom:20px;">
+        <tr><th>Product</th><th>Price</th><th>Qty</th><th>Subtotal</th></tr>
+        <?php foreach ($items as $it): ?>
+            <tr>
+                <td><?= htmlspecialchars($it['name']) ?></td>
+                <td>RM <?= number_format($it['price'], 2) ?></td>
+                <td><?= (int)$it['qty'] ?></td>
+                <td>RM <?= number_format($it['price'] * $it['qty'], 2) ?></td>
+            </tr>
+        <?php endforeach; ?>
+        <tr><td colspan="3" align="right"><strong>Total</strong></td>
+            <td><strong>RM <?= number_format($total, 2) ?></strong></td></tr>
+    </table>
+
+    <h3>Delivery Details</h3>
+    <div style="max-width:500px; margin-bottom:20px; padding:12px; border:1px solid #ccc; border-radius:6px; background:#fafafa;">
+        <p><strong>Name:</strong> <?= htmlspecialchars($user['name']) ?></p>
+        <p><strong>Phone:</strong> <?= htmlspecialchars($user['phone'] ?? '-') ?></p>
+        <p><strong>Address:</strong> <?= htmlspecialchars($user['address'] ?? '-') ?></p>
+        <p><strong>City:</strong> <?= htmlspecialchars($user['city'] ?? '-') ?></p>
+        <p><strong>Postcode:</strong> <?= htmlspecialchars($user['postcode'] ?? '-') ?></p>
+        <p style="font-size:13px; color:#666; margin-top:10px;">
+            Need to change these? <a href="profile.php">Edit your profile</a>.
+        </p>
+    </div>
+
+    <form method="post" action="checkout.php">
+        <button type="submit" class="btn">Place Order</button>
+    </form>
 </div>
 </body>
 </html>
