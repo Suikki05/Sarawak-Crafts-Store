@@ -124,29 +124,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         elseif ($action === 'delete') {
-            $productId = (int)($_POST['product_id'] ?? 0);
+    	$productId = (int)($_POST['product_id'] ?? 0);
 
-            $check = $pdo->prepare("SELECT admin_id FROM products WHERE id = ?");
-            $check->execute([$productId]);
-            $existing = $check->fetch();
+    	$check = $pdo->prepare("
+        SELECT name, admin_id, status
+        FROM products
+        WHERE id = ?
+    ");
+    $check->execute([$productId]);
+    $existing = $check->fetch();
 
-            if (!$existing || (int)$existing['admin_id'] !== $adminId) {
-                throw new Exception("You can only delete your own products.");
-            }
+    if (!$existing || (int)$existing['admin_id'] !== $adminId) {
+        throw new Exception("You can only manage your own products.");
+    }
 
-            $stmt = $pdo->prepare("DELETE FROM products WHERE id = ? AND admin_id = ?");
-            $stmt->execute([$productId, $adminId]);
-            $message = "Product deleted successfully!";
+    if ($existing['status'] === 'inactive') {
+        throw new Exception("This product is already inactive.");
+    }
 
-            $pdo->prepare("
-                INSERT INTO audit_logs (admin_id, action, product_id, details)
-                VALUES (?, 'PRODUCT_DELETED', ?, ?)
-            ")->execute([
-                $adminId,
-                $productId,
-                "Deleted product ID $productId"
-            ]);
-        }
+    $stmt = $pdo->prepare("
+        UPDATE products
+        SET status = 'inactive'
+        WHERE id = ? AND admin_id = ?
+    ");
+    $stmt->execute([$productId, $adminId]);
+
+    $message = "Product deactivated successfully!";
+
+    $pdo->prepare("
+        INSERT INTO audit_logs (admin_id, action, product_id, details)
+        VALUES (?, 'PRODUCT_DEACTIVATED', ?, ?)
+    ")->execute([
+        $adminId,
+        $productId,
+        "Deactivated product: " . $existing['name']
+    ]);
+}
 
     } catch (Exception $e) {
         $message = $e->getMessage();
